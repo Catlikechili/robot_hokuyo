@@ -3,6 +3,7 @@
 
 #include <QObject>
 #include <QProcess>
+#include <QTimer>
 
 #include <QFileDialog>
 #include <QDir>
@@ -25,7 +26,7 @@ private:
     QWidget *parent_widget_;
     QProcess *slam_process_;
     QProcess *save_map_process_;
-
+    
 };
 
 #endif

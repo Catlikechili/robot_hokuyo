@@ -17,6 +17,8 @@ namespace rviz_common
 class RenderPanel;
 class VisualizationManager;
 class Display;
+class ToolManager;
+class Tool;
 
 namespace ros_integration
 {
@@ -36,26 +38,27 @@ public:
 
     void initializeRViz();
 
-    void zoomIn();
-    void zoomOut();
-    void rotateLeft();
-    void rotateRight();
-    void rotateUp();
-    void rotateDown();
-    void resetView();
+    void topView();
+    void resetRViz();
 
     void enableTF(bool enable);
-    void enableLaser(bool enable);
-    void enableMap(bool enable);
 
     void setLaserTopic(QString topic);
     void setMapTopic(QString topic);
     void setFixedFrame(QString frame);
+    void setMarkerTopic(const QString &topic);
 
     QStringList getAllFrames();
     QStringList getLaserTopics();
     QStringList getMapTopics();
+    QStringList getMarkerTopics();
+
+    void setInitialPoseTool();
+    void setGoalPoseTool();
     void stop();
+
+//signals:
+//    void newLog(const QString &msg);
 
 private:
     QApplication *app_;
@@ -69,10 +72,14 @@ private:
     rviz_common::Display *tf_display_;
     rviz_common::Display *laser_display_;
     rviz_common::Display *map_display_;
+    rviz_common::Display *marker_display_;
 
     std::shared_ptr<rviz_common::ros_integration::RosNodeAbstraction> rviz_ros_node_;
     std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
     std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
+
+    rviz_common::Tool *initial_pose_tool_;
+    rviz_common::Tool *goal_pose_tool_;
 };
 
 #endif

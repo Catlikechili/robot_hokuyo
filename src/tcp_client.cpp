@@ -3,292 +3,378 @@
 #include <iostream>
 #include <string>
 #include <cstring>
-#include <sstream>
-#include <thread>
 #include <cmath>
+
+#include <future>
+#include <chrono>
 
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#include <sys/time.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <cerrno>
 
 #include <geometry_msgs/msg/twist.hpp>
-#include <nav_msgs/msg/odometry.hpp>
-#include <geometry_msgs/msg/transform_stamped.hpp>
-
-#include <tf2_ros/transform_broadcaster.h>
-#include <tf2/LinearMath/Quaternion.h>
+#include <std_msgs/msg/string.hpp>
+#include <std_msgs/msg/bool.hpp>
 
 class TcpClientNode : public rclcpp::Node
 {
 public:
-
-    TcpClientNode()
-    : Node("tcp_client_node")
+    TcpClientNode() : Node("tcp_client_node"), sock_(-1)
     {
-        /* Publisher */
-        vel_pub_ = this->create_publisher<geometry_msgs::msg::Twist>( "/cmd_vel", 10 );
+        /* Subscriber */
+        cmd_sub_ = this->create_subscription<geometry_msgs::msg::Twist>(
+            "/cmd_vel",
+            10,
+            std::bind(&TcpClientNode::cmdCallback, this, std::placeholders::_1));
 
-        odom_pub_ = this->create_publisher<nav_msgs::msg::Odometry>( "/odom", 10 );
+        ip_sub_ = this->create_subscription<std_msgs::msg::String>(
+            "/ip_connect",
+            10,
+            std::bind(&TcpClientNode::ipCallback, this, std::placeholders::_1));
 
-        /* TF broadcaster */
-        tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
+        camera_sub_ = this->create_subscription<std_msgs::msg::Bool>(
+            "/camera_status",
+            10,
+            std::bind(&TcpClientNode::cameraCallback, this, std::placeholders::_1));
+
+        cmd_timeout_ = this->declare_parameter("cmd_timeout", 0.5);
+        camera_status_timeout_ = this->declare_parameter("camera_status_timeout", 1.5);
+        last_cmd_time_ = this->now();
+        last_camera_status_time_ = this->now();
+
+        // Watchdog 10 Hz: không có /cmd_vel (tracker/GUI chết, treo) hoặc không có /camera_status
+        // trong thời gian cho phép -> gửi "0,0" và đợi tín hiệu quay lại
+        watchdog_timer_ = this->create_wall_timer(
+            std::chrono::milliseconds(100),
+            std::bind(&TcpClientNode::watchdogCallback, this));
 
         /* TCP */
-        std::string server_ip;
+        RCLCPP_INFO(
+            this->get_logger(),
+            "Waiting IP from GUI topic /ip_connect");
+    }
 
-        std::cout << "Enter ESP32 IP: ";
-        std::getline(std::cin, server_ip);
+    ~TcpClientNode()
+    {
+        if (sock_ >= 0)
+        {
+            // Tắt node (Ctrl+C / GUI stop): báo ESP32 dừng trước khi đóng socket,
+            // nếu không ESP32 sẽ giữ nguyên tốc độ cuối cùng
+            const char stop_msg[] = "0,0\n";
+            send(sock_, stop_msg, sizeof(stop_msg) - 1, MSG_NOSIGNAL);
+            close(sock_);
+            sock_ = -1;
+        }
+    }
 
-        int server_port = 1234;
+private:
+    /* TCP */
+    int sock_;
+    struct sockaddr_in server_addr_;
+    std::string last_sent_msg_;
+    rclcpp::Time last_send_time_{0, 0, RCL_ROS_TIME};
+    rclcpp::Time last_reconnect_try_{0, 0, RCL_ROS_TIME};
+    std::string last_ip_;
+    int last_port_ = 1234;
+
+    /* Watchdog */
+    rclcpp::TimerBase::SharedPtr watchdog_timer_;
+    rclcpp::Time last_cmd_time_{0, 0, RCL_ROS_TIME};
+    rclcpp::Time last_camera_status_time_{0, 0, RCL_ROS_TIME};
+    double cmd_timeout_ = 0.5;
+    double camera_status_timeout_ = 1.5;
+    bool cmd_timed_out_ = true;
+
+    /* ROS */
+    rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr cmd_sub_;
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr ip_sub_;
+    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr camera_sub_;
+
+    double L = 0.25;
+    double linear_velocity_ = 0.0;
+    double angular_velocity_ = 0.0;
+
+    bool is_camera = false;
+
+    bool connectTCP(const std::string &server_ip, int server_port)
+    {
+        if (sock_ >= 0)
+        {
+            close(sock_);
+            sock_ = -1;
+        }
 
         sock_ = socket(AF_INET, SOCK_STREAM, 0);
 
         if (sock_ < 0)
         {
-            RCLCPP_ERROR( this->get_logger(), "Cannot create socket" );
-            return;
+            RCLCPP_ERROR(
+                this->get_logger(),
+                "Cannot create socket: %s",
+                strerror(errno));
+
+            return false;
         }
+
+        // Trên Linux, SO_SNDTIMEO cũng là timeout của connect(): cho 2s để bắt tay qua Wi-Fi
+        // (không để mặc định ~2 phút làm treo executor khi nhập sai IP / ESP32 tắt)
+        setSendTimeoutMs(2000);
+
+        memset(&server_addr_, 0, sizeof(server_addr_));
 
         server_addr_.sin_family = AF_INET;
-
         server_addr_.sin_port = htons(server_port);
 
-        inet_pton( AF_INET, server_ip.c_str(), &server_addr_.sin_addr );
+        int ret = inet_pton(
+            AF_INET,
+            server_ip.c_str(),
+            &server_addr_.sin_addr);
 
-        if (connect(
-                sock_,
-                (struct sockaddr *)&server_addr_,
-                sizeof(server_addr_)) < 0)
+        if (ret <= 0)
         {
-            RCLCPP_ERROR( this->get_logger(), "Connection failed" );
+            RCLCPP_ERROR(
+                this->get_logger(),
+                "Invalid IP address");
+            close(sock_);
+            sock_ = -1;
+
+            return false;
+        }
+
+        RCLCPP_INFO(
+            this->get_logger(),
+            "Try connect to %s:%d",
+            server_ip.c_str(),
+            server_port);
+
+        ret = connect(
+            sock_,
+            (struct sockaddr *)&server_addr_,
+            sizeof(server_addr_));
+
+        if (ret < 0)
+        {
+            RCLCPP_ERROR(
+                this->get_logger(),
+                "Connection failed: %s",
+                strerror(errno));
 
             close(sock_);
+            sock_ = -1;
 
+            return false;
+        }
+
+        last_sent_msg_.clear();
+
+        // Sau khi đã kết nối: timeout gửi ngắn (200ms) để không treo executor,
+        // tắt Nagle để lệnh ~10 byte được gửi ngay thay vì bị gom chờ ACK (giảm trễ điều khiển)
+        setSendTimeoutMs(200);
+        int nodelay = 1;
+        setsockopt(sock_, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+
+        RCLCPP_INFO(
+            this->get_logger(),
+            "Connected to ESP32");
+
+        return true;
+    }
+
+    void setSendTimeoutMs(int ms)
+    {
+        struct timeval tv;
+        tv.tv_sec = ms / 1000;
+        tv.tv_usec = (ms % 1000) * 1000;
+        setsockopt(sock_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    }
+
+    // Thử kết nối lại IP cuối cùng, tối đa 1 lần / 2s
+    void tryReconnect()
+    {
+        if (last_ip_.empty())
             return;
-        }
 
-        RCLCPP_INFO( this->get_logger(), "Connected to ESP32" );
+        auto now = this->now();
+        if ((now - last_reconnect_try_).seconds() < 2.0)
+            return;
 
-        /* Timer update odom */
-        last_time_ = this->get_clock()->now();
-
-        timer_ = this->create_wall_timer(
-                    std::chrono::milliseconds(20),
-                    std::bind(
-                        &TcpClientNode::updateOdometry,
-                        this)
-                    );
-
-        /* Thread đọc terminal */
-        input_thread_ = std::thread(
-                &TcpClientNode::inputLoop,
-                this
-            );
+        last_reconnect_try_ = now;
+        RCLCPP_WARN(this->get_logger(), "Reconnecting to %s:%d ...", last_ip_.c_str(), last_port_);
+        connectTCP(last_ip_, last_port_);
     }
 
-    ~TcpClientNode()
+    // Gửi lệnh; nếu socket hỏng (ESP32 reset / rớt Wi-Fi) thì đóng và tự kết nối lại
+    bool sendTCP(const std::string &data)
     {
+        if (sock_ < 0)
+        {
+            tryReconnect();
+            return false;
+        }
+
+        ssize_t n = send(sock_, data.c_str(), data.length(), MSG_NOSIGNAL);
+        if (n == static_cast<ssize_t>(data.length()))
+            return true;
+
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+        {
+            // Bộ đệm gửi đầy tạm thời: bỏ gói này, lệnh kế tiếp sẽ thay thế
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000, "TCP send buffer full, dropping command");
+            return false;
+        }
+
+        RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                              "TCP send failed (%s) -> closing socket", n < 0 ? strerror(errno) : "partial write");
         close(sock_);
-
-        if (input_thread_.joinable())
-        {
-            input_thread_.join();
-        }
+        sock_ = -1;
+        tryReconnect();
+        return false;
     }
 
-private:
-
-    /* Thread nhập terminal */
-    void inputLoop()
+    void watchdogCallback()
     {
-        while (rclcpp::ok())
+        auto now = this->now();
+        const std::string stop_msg = "0,0\n";
+
+        // 1) Không nhận /camera_status quá lâu (node camera chết đột ngột, không kịp gửi False)
+        if (is_camera && (now - last_camera_status_time_).seconds() > camera_status_timeout_)
         {
-            std::cout << "Enter message: ";
-
-            std::string msg;
-
-            std::getline(std::cin, msg);
-
-            std::stringstream ss(msg);
-
-            std::string left_str;
-            std::string right_str;
-
-            if (std::getline(ss, left_str, ',') &&
-                std::getline(ss, right_str))
+            is_camera = false;
+            RCLCPP_WARN(this->get_logger(), "No /camera_status for %.1fs -> treat as camera lost, STOP", camera_status_timeout_);
+            if (sendTCP(stop_msg))
             {
-                float left_pwm =
-                    std::stof(left_str);
+                last_sent_msg_ = stop_msg;
+                last_send_time_ = now;
+            }
+        }
 
-                float right_pwm =
-                    std::stof(right_str);
+        // 2) Không nhận /cmd_vel quá cmd_timeout -> dừng
+        if ((now - last_cmd_time_).seconds() <= cmd_timeout_)
+            return;
 
-                //
-                // PWM -> wheel velocity
-                //
-                float v_l = -(0.001915 * left_pwm + 0.00053);
+        if (!cmd_timed_out_)
+        {
+            cmd_timed_out_ = true;
+            RCLCPP_WARN(this->get_logger(), "No /cmd_vel for %.1fs -> STOP and wait for commands", cmd_timeout_);
+        }
 
-                float v_r = 0.001915 * right_pwm + 0.00053;
-
-                /* Robot velocity */
-                linear_velocity_ = (v_r + v_l) / 2.0;
-
-                angular_velocity_ = (v_r - v_l) / 0.25;
-
-                //
-                // Publish velocity
-                //
-                geometry_msgs::msg::Twist vel_msg;
-
-                vel_msg.linear.x =
-                    linear_velocity_;
-
-                vel_msg.angular.z =
-                    angular_velocity_;
-
-                vel_pub_->publish(vel_msg);
-
-                //
-                // Send TCP
-                //
-                msg += "\n";
-
-                send(
-                    sock_,
-                    msg.c_str(),
-                    msg.length(),
-                    0
-                );
-
-                RCLCPP_INFO(
-                    this->get_logger(),
-                    "Sent: %s",
-                    msg.c_str()
-                );
+        // Gửi "0,0" ngay lần đầu, sau đó nhắc lại mỗi 0.5s (phòng gói trước bị mất / ESP32 vừa kết nối lại)
+        if (last_sent_msg_ != stop_msg || (now - last_send_time_).seconds() > 0.5)
+        {
+            if (sendTCP(stop_msg))
+            {
+                last_sent_msg_ = stop_msg;
+                last_send_time_ = now;
             }
         }
     }
 
-    /* Timer callback update odom */
-    void updateOdometry()
+    void ipCallback(const std_msgs::msg::String::SharedPtr msg)
     {
-        auto now = this->get_clock()->now();
+        std::string data = msg->data;
+        std::string ip;
+        int port = 1234;
 
-        double dt = (now - last_time_).seconds();
+        size_t pos = data.find(':');
 
-        last_time_ = now;
+        if (pos != std::string::npos)
+        {
+            ip = data.substr(0, pos);
+            try
+            {
+                port = std::stoi(data.substr(pos + 1));
+            }
+            catch (const std::exception &)
+            {
+                RCLCPP_ERROR(this->get_logger(), "Invalid port in '%s'", data.c_str());
+                return;
+            }
+        }
+        else
+        {
+            ip = data;
+        }
 
-        /* Update pose */
-        x_ += linear_velocity_ * std::cos(theta_) * dt;
+        RCLCPP_INFO(this->get_logger(), "Received IP: %s", ip.c_str());
 
-        y_ += linear_velocity_ * std::sin(theta_) * dt;
-
-        theta_ += angular_velocity_ * dt;
-
-        /* Quaternion */
-        tf2::Quaternion q;
-
-        q.setRPY(0, 0, theta_);
-
-        //
-        // TF
-        //
-        geometry_msgs::msg::TransformStamped t;
-
-        t.header.stamp = now;
-
-        t.header.frame_id = "odom";
-
-        t.child_frame_id =
-            "base_footprint";
-
-        t.transform.translation.x = x_;
-        t.transform.translation.y = y_;
-        t.transform.translation.z = 0.0;
-
-        t.transform.rotation.x = q.x();
-        t.transform.rotation.y = q.y();
-        t.transform.rotation.z = q.z();
-        t.transform.rotation.w = q.w();
-
-        tf_broadcaster_->sendTransform(t);
-
-        //
-        // Odom
-        //
-        nav_msgs::msg::Odometry odom;
-
-        odom.header.stamp = now;
-
-        odom.header.frame_id = "odom";
-
-        odom.child_frame_id =
-            "base_footprint";
-
-        odom.pose.pose.position.x = x_;
-        odom.pose.pose.position.y = y_;
-
-        odom.pose.pose.orientation.x = q.x();
-
-        odom.pose.pose.orientation.y = q.y();
-
-        odom.pose.pose.orientation.z = q.z();
-
-        odom.pose.pose.orientation.w = q.w();
-
-        odom.twist.twist.linear.x = linear_velocity_;
-
-        odom.twist.twist.angular.z = angular_velocity_;
-
-        odom_pub_->publish(odom);
-
-        RCLCPP_INFO(
-            this->get_logger(),
-            "x=%.2f y=%.2f theta=%.2f",
-            x_,
-            y_,
-            theta_
-        );
+        last_ip_ = ip;
+        last_port_ = port;
+        last_reconnect_try_ = this->now();
+        connectTCP(ip, port);
     }
 
-private:
+    void cameraCallback(const std_msgs::msg::Bool::SharedPtr msg)
+    {
+        bool prev_camera = is_camera;
+        is_camera = msg->data;
+        last_camera_status_time_ = this->now();
 
-    /* TCP */
-    int sock_;
-    struct sockaddr_in server_addr_;
+        if (!is_camera)
+        {
+            if (prev_camera)
+            {
+                std::string msg_tcp = "0,0\n";
+                if (sendTCP(msg_tcp))
+                    last_sent_msg_ = msg_tcp;
+            }
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000, "Camera Lost!!!");
+            return;
+        }
+    }
 
-    /* ROS */
-    rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr vel_pub_;
+    void cmdCallback(const geometry_msgs::msg::Twist::SharedPtr msg)
+    {
+        // Camera mất -> bỏ qua lệnh và KHÔNG làm mới mốc thời gian,
+        // để watchdog tiếp tục nhắc "0,0" mỗi 0.5s
+        if (!is_camera)
+        {
+            return;
+        }
 
-    rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
+        last_cmd_time_ = this->now();
+        if (cmd_timed_out_)
+        {
+            cmd_timed_out_ = false;
+            RCLCPP_INFO(this->get_logger(), "/cmd_vel resumed");
+        }
+        linear_velocity_ = msg->linear.x;
+        angular_velocity_ = msg->angular.z;
 
-    std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
+        // compute msg send to tcp
+        double vR = linear_velocity_ + L / 2.0 * angular_velocity_;
+        double vL = linear_velocity_ - L / 2.0 * angular_velocity_;
 
-    rclcpp::TimerBase::SharedPtr timer_;
+        int msg_vel_L = static_cast<int>(std::round(-(vL - 0.00053) / 0.001915));
+        int msg_vel_R = static_cast<int>(std::round((vR - 0.00053) / 0.001915));
 
-    /* Thread */
-    std::thread input_thread_;
+        std::string msg_tcp = std::to_string(msg_vel_L) + "," +
+                              std::to_string(msg_vel_R) + "\n";
 
-    /* Robot state */
-    double x_ = 0.0;
-    double y_ = 0.0;
-    double theta_ = 0.0;
+        auto now = this->now();
+        // Tránh bắn trùng lặp cùng một lệnh "0,0" liên tục làm nghẽn buffer TCP của ESP32 và GUI Log
+        if (msg_tcp == last_sent_msg_ && (now - last_send_time_).seconds() < 0.25)
+        {
+            return;
+        }
 
-    double linear_velocity_ = 0.0;
-    double angular_velocity_ = 0.0;
-
-    rclcpp::Time last_time_;
+        if (sendTCP(msg_tcp))
+        {
+            last_sent_msg_ = msg_tcp;
+            last_send_time_ = now;
+            RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 500, "Sent: %s", msg_tcp.c_str());
+        }
+    }
 };
 
 int main(int argc, char *argv[])
 {
     rclcpp::init(argc, argv);
-
     auto node = std::make_shared<TcpClientNode>();
-
     rclcpp::spin(node);
-
     rclcpp::shutdown();
-
     return 0;
 }

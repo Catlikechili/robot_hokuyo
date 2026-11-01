@@ -28,7 +28,8 @@
       <origin xyz="0 0 ${ofset_z}" rpy="0 0 0" />
 
       <geometry>
-        <mesh filename="package://robot_hokuyo/meshes/base_link.STL" />
+        <cylinder radius="0.1" length="0.005"/>
+        <!-- <mesh filename="package://robot_hokuyo/meshes/base_link.STL" /> -->
       </geometry>
 
       <material name="">
@@ -63,10 +64,11 @@
     </inertial>
 
     <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+      <origin xyz="0 0 0" rpy="1.5708 0 0" />
 
       <geometry>
-        <mesh filename="package://robot_hokuyo/meshes/right_wheel.STL" />
+        <cylinder radius="0.0325" length="0.026"/>
+        <!-- <mesh filename="package://robot_hokuyo/meshes/right_wheel.STL" /> -->
       </geometry>
 
       <material name="">
@@ -102,10 +104,11 @@
     </inertial>
 
     <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+      <origin xyz="0 0 0" rpy="1.5708 0 0" />
 
       <geometry>
-        <mesh filename="package://robot_hokuyo/meshes/left_wheel.STL" />
+        <cylinder radius="0.0325" length="0.026"/>
+        <!-- <mesh filename="package://robot_hokuyo/meshes/left_wheel.STL" /> -->
       </geometry>
 
       <material name="">
@@ -144,7 +147,8 @@
       <origin xyz="0 0 0" rpy="0 0 0" />
 
       <geometry>
-        <mesh filename="package://robot_hokuyo/meshes/front_caster.STL" />
+        <sphere radius="0.015"/>
+        <!-- <mesh filename="package://robot_hokuyo/meshes/front_caster.STL" /> -->
       </geometry>
 
       <material name="">
@@ -183,7 +187,8 @@
       <origin xyz="0 0 0" rpy="0 0 0" />
 
       <geometry>
-        <mesh filename="package://robot_hokuyo/meshes/back_caster.STL" />
+        <sphere radius="0.015"/>
+        <!-- <mesh filename="package://robot_hokuyo/meshes/back_caster.STL" /> -->
       </geometry>
 
       <material name="">
@@ -222,7 +227,8 @@
       <origin xyz="0 0 0" rpy="0 0 0" />
 
       <geometry>
-        <mesh filename="package://robot_hokuyo/meshes/laser_link.STL" />
+        <cylinder radius="0.035" length="0.05"/>
+        <!-- <mesh filename="package://robot_hokuyo/meshes/laser_link.STL" /> -->
       </geometry>
 
       <material name="">
@@ -239,6 +245,30 @@
     <child link="lidar_link" />
     <axis xyz="0 0 0" />
   </joint>
+  
+  <!-- ######################### camera_link ######################### -->
+  <link name="camera_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+
+      <geometry>
+        <box size="0.030 0.10 0.035"/>
+      </geometry>
+
+      <material name="">
+        <color rgba="0.701960784313725 0.552941176470588 0.00392156862745098 1" />
+      </material>
+    </visual>
+  </link>
+
+  <joint name="camera_joint" type="fixed">
+    <origin
+      xyz="0.022 0 ${ofset_z + 0.30}"
+      rpy="0 0 0" />
+    <parent link="base_link" />
+    <child link="camera_link" />
+    <axis xyz="0 0 0" />
+  </joint>
 
   <!-- Odomertry -->
   <gazebo>
@@ -248,8 +278,8 @@
       <right_joint>right_joint</right_joint>
 
       <!-- kinematics -->
-      <wheel_separation>0.236</wheel_separation>
-      <wheel_diameter>0.13</wheel_diameter>
+      <wheel_separation>0.25</wheel_separation>
+      <wheel_diameter>0.065</wheel_diameter>
 
       <!-- limits -->
       <max_wheel_torque>80</max_wheel_torque>

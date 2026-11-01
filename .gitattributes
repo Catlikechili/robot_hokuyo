@@ -1,0 +1,11 @@
+# Giữ LF cho file chạy trên Linux dù commit từ Windows
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+*.launch.py text eol=lf
+*.caffemodel binary
+*.STL binary
+*.stl binary
+*.pgm binary
+*.data binary
+*.posegraph binary

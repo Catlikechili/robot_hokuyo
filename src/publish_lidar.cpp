@@ -1,182 +1,210 @@
-/*!
-  \~japanese
-  \example get_distance.c �����f�[�^���擾����
-  \~english
-  \example get_distance.c Obtains distance data
-  \~
-  \author Satofumi KAMIMURA
-
-  $Id$
-*/
 #include <rclcpp/rclcpp.hpp>
-
+#include <sensor_msgs/msg/laser_scan.hpp>
 #include "urg_sensor.h"
 #include "urg_utils.h"
-
 #include <stdlib.h>
 #include <stdio.h>
 #include <math.h>
+#include <limits>
+#include <vector>
+#include <string>
+#include <thread>
+#include <atomic>
+#include <chrono>
 
-#include <sensor_msgs/msg/laser_scan.hpp>
-
-static void print_data(urg_t *urg, long data[], int data_n, long time_stamp)
+class LidarPublisher : public rclcpp::Node
 {
-    printf("=== SCAN (timestamp: %ld) ===\n", time_stamp);
-#if 0
-    int front_index;
-
-    (void)data_n;
-
-    // \~japanese �O���̃f�[�^�݂̂�\��
-    // \~english Shows only the front step
-    front_index = urg_step2index(urg, 0);
-    printf("%ld [mm], (%ld [msec])\n", data[front_index], time_stamp);
-
-#else
-    (void)time_stamp;
-
-    int i;
-    long min_distance;
-    long max_distance;
-
-    // \~japanese �S�Ẵf�[�^�� X-Y �̈ʒu��\��
-    // \~english Prints the X-Y coordinates for all the measurement points
-    urg_distance_min_max(urg, &min_distance, &max_distance);
-    for (i = 0; i < data_n; ++i)
+public:
+    LidarPublisher() : Node("lidar_hokuyo_node"), 
+                        urg_initialized_(false), 
+                        error_count_(0),
+                        running_(true)
     {
-        long l = data[i];
+        // 1. Khai báo parameters
+        this->declare_parameter<std::string>("port", "/dev/ttyACM0");
+        this->declare_parameter<int>("baud", 115200);
+        this->declare_parameter<std::string>("frame_id", "lidar_link");
+        this->declare_parameter<double>("range_min", 0.02);
+        this->declare_parameter<double>("range_max", 30.0);
+        this->declare_parameter<double>("scan_time", 0.1);
+        this->declare_parameter<int>("error_threshold", 5);       // số lần lỗi trước khi reconnect
+        this->declare_parameter<int>("reconnect_interval_ms", 2000); // thời gian chờ giữa các lần thử
 
-        if ((l <= min_distance) || (l >= max_distance))
-        {
-            continue;
+        // 2. Lấy giá trị
+        port_ = this->get_parameter("port").as_string();
+        baud_ = this->get_parameter("baud").as_int();
+        frame_id_ = this->get_parameter("frame_id").as_string();
+        range_min_ = this->get_parameter("range_min").as_double();
+        range_max_ = this->get_parameter("range_max").as_double();
+        scan_time_ = this->get_parameter("scan_time").as_double();
+        error_threshold_ = this->get_parameter("error_threshold").as_int();
+        reconnect_interval_ms_ = this->get_parameter("reconnect_interval_ms").as_int();
+
+        // 3. Publisher: giữ RELIABLE để tương thích cả subscriber reliable (person_tracker, ekf_odom,
+        //    leg_follower, RViz) lẫn best-effort (slam_toolbox, nav2). Depth 5 để không dồn scan cũ.
+        scan_pub_ = this->create_publisher<sensor_msgs::msg::LaserScan>("/scan", rclcpp::QoS(rclcpp::KeepLast(5)));
+
+        // 4. Thử kết nối lần đầu
+        if (!initialize_lidar()) {
+            RCLCPP_ERROR(this->get_logger(), "Initial connection failed. Will retry in background thread.");
         }
 
-#if 0
-            double radian;
-            long x;
-            long y;
-
-            radian = urg_index2rad(urg, i);
-            x = (long)(l * cos(radian));
-            y = (long)(l * sin(radian));
-            printf("(%ld, %ld), ", x, y);
-#else
-        printf("%ld ", l);
-#endif
+        // 5. Luồng đọc chuyên biệt đồng bộ trực tiếp với chu kỳ phần cứng LiDAR
+        // Tránh hiện tượng lệch pha giữa ROS timer (100ms) và tốc độ quay thực tế gây tràn buffer Serial
+        scan_thread_ = std::thread(&LidarPublisher::scan_loop, this);
     }
-    printf("\n=============================\n\n");
-#endif
-}
+
+    ~LidarPublisher()
+    {
+        running_ = false;
+        if (scan_thread_.joinable()) {
+            scan_thread_.join();
+        }
+        if (urg_initialized_) {
+            urg_close(&urg_);
+            RCLCPP_INFO(this->get_logger(), "LiDAR closed on shutdown");
+        }
+    }
+
+private:
+    // Hàm khởi tạo (mở cổng, cấu hình, start measurement)
+    bool initialize_lidar()
+    {
+        // Đóng kết nối cũ nếu có
+        if (urg_initialized_) {
+            urg_close(&urg_);
+            urg_initialized_ = false;
+        }
+
+        RCLCPP_INFO(this->get_logger(), "Opening LiDAR on %s at %d baud", port_.c_str(), baud_);
+        if (urg_open(&urg_, URG_SERIAL, port_.c_str(), baud_) < 0) {
+            RCLCPP_ERROR(this->get_logger(), "Cannot open LiDAR at %s", port_.c_str());
+            return false;
+        }
+
+        // Đặt timeout ngắn hơn (500ms thay vì 1000ms mặc định) để phát hiện lỗi nhanh
+        urg_set_timeout_msec(&urg_, 500);
+
+        int max_size = urg_max_data_size(&urg_);
+        if (max_size <= 0) {
+            RCLCPP_ERROR(this->get_logger(), "Invalid max_data_size");
+            urg_close(&urg_);
+            return false;
+        }
+        data_.resize(max_size);
+
+        if (urg_start_measurement(&urg_, URG_DISTANCE, URG_SCAN_INFINITY, 0, 1) < 0) {
+            RCLCPP_ERROR(this->get_logger(), "Failed to start measurement: %s", urg_error(&urg_));
+            urg_close(&urg_);
+            return false;
+        }
+
+        // Lấy min/max distance và chuẩn bị sẵn các trường cố định của message
+        urg_distance_min_max(&urg_, &min_distance_, &max_distance_);
+
+        scan_msg_.header.frame_id = frame_id_;
+        scan_msg_.scan_time = scan_time_;
+        scan_msg_.time_increment = 0.0;
+        scan_msg_.range_min = range_min_;
+        scan_msg_.range_max = range_max_;
+        scan_msg_.ranges.resize(max_size);
+
+        urg_initialized_ = true;
+        error_count_ = 0;                // reset lỗi
+        RCLCPP_INFO(this->get_logger(), "LiDAR initialized successfully (max points: %d)", max_size);
+        return true;
+    }
+
+    // Vòng lặp đọc liên tục trên luồng riêng để xả buffer Serial tức thì
+    void scan_loop()
+    {
+        while (rclcpp::ok() && running_) {
+            if (!urg_initialized_) {
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000, "Attempting to reconnect LiDAR...");
+                if (!initialize_lidar()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(reconnect_interval_ms_));
+                }
+                continue;
+            }
+
+            long timestamp = 0;
+            int n = urg_get_distance(&urg_, data_.data(), &timestamp);
+            if (n <= 0) {
+                error_count_++;
+                RCLCPP_WARN(this->get_logger(), "urg_get_distance failed (%d/%d): %s",
+                            error_count_, error_threshold_, urg_error(&urg_));
+
+                if (error_count_ >= error_threshold_) {
+                    RCLCPP_ERROR(this->get_logger(), "Too many errors (%d), reopening LiDAR port...", error_count_);
+                    urg_close(&urg_);
+                    urg_initialized_ = false;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(reconnect_interval_ms_));
+                } else {
+                    // Lưu ý quan trọng: Khi có lỗi checksum/timeout, hàm nội bộ của urg_sensor.c
+                    // tự động gửi lệnh "QT\n" làm dừng quá trình đo URG_SCAN_INFINITY.
+                    // Cần gọi lại urg_start_measurement ngay để LiDAR tiếp tục gửi dữ liệu!
+                    urg_start_measurement(&urg_, URG_DISTANCE, URG_SCAN_INFINITY, 0, 1);
+                }
+                continue;
+            }
+
+            // Reset lỗi khi đọc thành công
+            error_count_ = 0;
+
+            if (n < 2) {
+                continue;
+            }
+
+            scan_msg_.header.stamp = this->now();
+            scan_msg_.angle_min = urg_index2rad(&urg_, 0);
+            scan_msg_.angle_max = urg_index2rad(&urg_, n - 1);
+            scan_msg_.angle_increment = (scan_msg_.angle_max - scan_msg_.angle_min) / (n - 1);
+
+            if (static_cast<int>(scan_msg_.ranges.size()) != n) {
+                scan_msg_.ranges.resize(n);
+            }
+
+            const float inv_1000 = 0.001f;
+            const float inf = std::numeric_limits<float>::infinity();
+            for (int i = 0; i < n; ++i) {
+                long l = data_[i];
+                if ((l <= min_distance_) || (l >= max_distance_)) {
+                    scan_msg_.ranges[i] = inf;
+                } else {
+                    scan_msg_.ranges[i] = static_cast<float>(l) * inv_1000;
+                }
+            }
+
+            scan_pub_->publish(scan_msg_);
+        }
+    }
+
+    // Các biến thành viên
+    urg_t urg_;
+    std::atomic<bool> urg_initialized_;
+    int error_count_;                  // số lần đọc lỗi liên tiếp
+    int error_threshold_;
+    int reconnect_interval_ms_;
+    std::atomic<bool> running_;
+    std::thread scan_thread_;
+
+    std::vector<long> data_;
+    long min_distance_, max_distance_;
+    sensor_msgs::msg::LaserScan scan_msg_;
+
+    std::string port_;
+    int baud_;
+    std::string frame_id_;
+    double range_min_, range_max_, scan_time_;
+
+    rclcpp::Publisher<sensor_msgs::msg::LaserScan>::SharedPtr scan_pub_;
+};
 
 int main(int argc, char *argv[])
 {
     rclcpp::init(argc, argv);
-
-    auto node = rclcpp::Node::make_shared("hokuyo_node");
-    auto publisher = node->create_publisher<sensor_msgs::msg::LaserScan>("/scan", 10);
-
-    // enum
-    // {
-    //     CAPTURE_TIMES = 1,
-    // };
-    urg_t urg;
-    long *data = NULL;
-    long time_stamp;
-    int n;
-    // int i;
-
-    // connection
-    if (urg_open(&urg, URG_SERIAL, "/dev/ttyACM0", 115200) < 0)
-    {
-        printf("Cannot open LiDAR\n");
-        return 1;
-    }
-
-    // if (open_urg_sensor(&urg, argc, argv) < 0)
-    // {
-    //     return 1;
-    // }
-
-    data = (long *)malloc(urg_max_data_size(&urg) * sizeof(data[0]));
-    if (!data)
-    {
-        perror("urg_max_index()");
-        return 1;
-    }
-
-    // \~japanese �f�[�^�擾
-    // \~english Gets measurement data
-#if 0
-    // \~japanese �f�[�^�̎擾�͈͂�ύX����ꍇ
-    // \~english Case where the measurement range (start/end steps) is defined
-    urg_set_scanning_parameter(&urg,
-                               urg_deg2step(&urg, -90),
-                               urg_deg2step(&urg, +90), 0);
-#endif
-
-    urg_start_measurement(&urg, URG_DISTANCE, URG_SCAN_INFINITY, 0, 1);
-    RCLCPP_INFO(node->get_logger(), "LiDAR started");
-    while (rclcpp::ok())
-    {
-        n = urg_get_distance(&urg, data, &time_stamp);
-        if (n <= 0)
-        {
-            RCLCPP_ERROR(node->get_logger(), "urg_get_distance: %s", urg_error(&urg));
-            printf("urg_get_distance: %s\n", urg_error(&urg));
-            free(data);
-            urg_close(&urg);
-            return 1;
-        }
-        // print_data(&urg, data, n, time_stamp);
-
-        // Publish topic /hokuyo_scan
-        sensor_msgs::msg::LaserScan scan;
-        scan.header.stamp = node->now();
-        scan.header.frame_id = "lidar_link";
-
-        scan.angle_min = urg_index2rad(&urg, 0);
-        scan.angle_max = urg_index2rad(&urg, n - 1);
-
-        scan.angle_increment = (scan.angle_max - scan.angle_min) / (n - 1);
-        scan.scan_time = 0.1;
-        scan.time_increment = 0.0;
-
-        scan.range_min = 0.02;
-        scan.range_max = 30.0;
-        scan.ranges.resize(n);
-
-        long min_distance;
-        long max_distance;
-
-        urg_distance_min_max( &urg, &min_distance, &max_distance);
-
-        for (int i = 0; i < n; ++i)
-        {
-            long l = data[i];
-
-            if ((l <= min_distance) || (l >= max_distance))
-            {
-                scan.ranges[i] =
-                    std::numeric_limits<float>::infinity();
-            }
-            else
-            {
-                scan.ranges[i] =
-                    l / 1000.0;
-            }
-        }
-
-        publisher->publish(scan);
-        rclcpp::spin_some(node);
-    }
-
-    // \~japanese �ؒf
-    // \~english Disconnects
-    free(data);
-    urg_close(&urg);
-
-#if defined(URG_MSC)
-    getchar();
-#endif
+    auto node = std::make_shared<LidarPublisher>();
+    rclcpp::spin(node);
+    rclcpp::shutdown();
     return 0;
 }

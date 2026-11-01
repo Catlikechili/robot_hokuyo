@@ -1,0 +1,19 @@
+# colcon
+build/
+install/
+log/
+
+# Python
+__pycache__/
+*.pyc
+
+# Log khi chạy
+scripts/logs/
+person_tracking_log.csv
+person_log.csv
+
+# File cấu hình cá nhân / thư mục build của Qt Creator
+CMakeLists.txt.user
+*.pro.user
+*.pro.user.*
+QTApp/build-*/

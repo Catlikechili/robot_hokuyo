@@ -2,6 +2,7 @@
 
 #include <rviz_common/render_panel.hpp>
 #include <rviz_common/visualization_manager.hpp>
+#include <rviz_common/tool_manager.hpp>
 #include <rviz_common/view_manager.hpp>
 #include <rviz_common/view_controller.hpp>
 #include <rviz_common/display.hpp>
@@ -48,7 +49,22 @@ void RVizManager::initializeRViz()
     /* Start update */
     manager_->startUpdate();
 
-    #if 1/* Layout */
+    // add mount click
+    manager_->getViewManager()->setCurrentViewControllerType(
+                "rviz_default_plugins/Orbit");
+
+    auto tool_manager = manager_->getToolManager();
+    tool_manager->setCurrentTool(tool_manager->addTool(
+            "rviz_default_plugins/Interact"));
+
+    // add tool 2D Pose Estimate and 2D Goal Pose
+    initial_pose_tool_ = manager_->getToolManager()->addTool(
+            "rviz_default_plugins/SetInitialPose");
+
+    goal_pose_tool_ = manager_->getToolManager()->addTool(
+            "rviz_default_plugins/SetGoal");
+
+    /* Layout */
     if(rviz_widget_->layout() == nullptr)
     {
         QVBoxLayout *layout = new QVBoxLayout(rviz_widget_);
@@ -61,7 +77,10 @@ void RVizManager::initializeRViz()
     {
         rviz_widget_->layout()->addWidget(render_panel_);
     }
-    #endif
+    render_panel_->setFocusPolicy(Qt::StrongFocus);
+    render_panel_->setMouseTracking(true);
+    render_panel_->setFocus();
+    render_panel_->installEventFilter(this);
 
     #if 1 /* Add Grid */
     auto grid = manager_->createDisplay(
@@ -102,18 +121,34 @@ void RVizManager::initializeRViz()
     laser_display_ = manager_->createDisplay(
                 "rviz_default_plugins/LaserScan",
                 "Laser",
-                false);
+                true);
 
-//    laser_display_->subProp("Topic")->setValue("/scan");
+    laser_display_->subProp("Style")->setValue("Points");
+    laser_display_->subProp("Size (Pixels)")->setValue(3);
+    laser_display_->subProp("Alpha")->setValue(1);
+    laser_display_->subProp("Decay Time")->setValue(0);
+    laser_display_->subProp("Color Transformer")->setValue("FlatColor");
+    laser_display_->subProp("Color")->setValue(QColor(237, 51, 59));
+
+    laser_display_->subProp("Topic")->setValue("/scan");
     #endif
 
     #if 1 /* map */
     map_display_ = manager_->createDisplay(
             "rviz_default_plugins/Map",
             "Map",
-            false);
+            true);
 
-//    map_display_->subProp("Topic")->setValue("/map");
+    map_display_->subProp("Topic")->setValue("/map");
+    #endif
+
+    #if 1 /* MarkerArray */
+    marker_display_ = manager_->createDisplay(
+            "rviz_default_plugins/MarkerArray",
+            "Leg Markers",
+            true);
+
+    marker_display_->subProp("Topic")->setValue("/leg_markers");
     #endif
 
     #if 0 /* trajectory */
@@ -125,107 +160,39 @@ void RVizManager::initializeRViz()
     #endif
 }
 
-void RVizManager::zoomIn()
+//void RVizManager::rotateLeft()
+//{
+//    auto view = manager_->getViewManager()->getCurrent();
+//
+//    if(view)
+//    {
+//        float yaw = view->subProp("Yaw")->getValue().toFloat();
+//        yaw -= 0.1;
+//
+//        view->subProp("Yaw")->setValue(yaw);
+//    }
+//}
+
+void RVizManager::topView()
 {
     auto view = manager_->getViewManager()->getCurrent();
 
-    if(view)
-    {
-        float dist = view->subProp("Distance")->getValue().toFloat();
-        dist += 1.0;
-        if(dist < 0.5)
-            dist = 0.5;
+    if(view) {
+        /* Reset camera distance */
+        view->subProp("Distance")->setValue(15.0);
 
-        view->subProp("Distance")->setValue(dist);
+        /* Reset yaw */
+        view->subProp("Yaw")->setValue(0.0);
+
+        /* Reset pitch */
+        view->subProp("Pitch")->setValue(1.57);
+
+        /* Reset focal point */
+        view->subProp("Focal Point")->setValue("0; 0; 0");
+
+        /* Force update */
+        manager_->queueRender();
     }
-}
-
-void RVizManager::zoomOut()
-{
-    auto view = manager_->getViewManager()->getCurrent();
-
-    if(view)
-    {
-        float dist = view->subProp("Distance")->getValue().toFloat();
-        dist -= 1.0;
-
-        view->subProp("Distance")->setValue(dist);
-    }
-}
-
-void RVizManager::rotateLeft()
-{
-    auto view = manager_->getViewManager()->getCurrent();
-
-    if(view)
-    {
-        float yaw = view->subProp("Yaw")->getValue().toFloat();
-        yaw -= 0.1;
-
-        view->subProp("Yaw")->setValue(yaw);
-    }
-}
-
-void RVizManager::rotateRight()
-{
-    auto view = manager_->getViewManager()->getCurrent();
-
-    if(view)
-    {
-        float yaw = view->subProp("Yaw")->getValue().toFloat();
-        yaw += 0.1;
-
-        view->subProp("Yaw")->setValue(yaw);
-    }
-}
-
-void RVizManager::rotateUp()
-{
-    auto view = manager_->getViewManager()->getCurrent();
-
-    if(view)
-    {
-        float pitch = view->subProp("Pitch")->getValue().toFloat();
-        pitch -= 0.1;
-
-        view->subProp("Pitch")->setValue(pitch);
-    }
-}
-
-void RVizManager::rotateDown()
-{
-    auto view = manager_->getViewManager()->getCurrent();
-
-    if(view)
-    {
-        float pitch = view->subProp("Pitch")->getValue().toFloat();
-        pitch += 0.1;
-
-        view->subProp("Pitch")->setValue(pitch);
-    }
-}
-
-void RVizManager::resetView()
-{
-    auto view = manager_->getViewManager()->getCurrent();
-
-    if(!view)
-        return;
-
-    /* Reset camera distance */
-    view->subProp("Distance")->setValue(10.0);
-
-    /* Reset yaw */
-    view->subProp("Yaw")->setValue(0.0);
-
-    /* Reset pitch */
-    view->subProp("Pitch")->setValue(0.785);
-
-    /* Reset focal point */
-    view->subProp("Focal Point")->setValue("0; 0; 0");
-
-    /* Force update */
-    manager_->queueRender();
 }
 
 QStringList RVizManager::getAllFrames()
@@ -295,27 +262,35 @@ QStringList RVizManager::getMapTopics()
     return list;
 }
 
+QStringList RVizManager::getMarkerTopics()
+{
+    QStringList list;
+
+    auto topics = node_->get_topic_names_and_types();
+
+    for(auto &topic : topics)
+    {
+        std::string name = topic.first;
+
+        for(auto &type : topic.second)
+        {
+            if(type == "visualization_msgs/msg/MarkerArray")
+            {
+                list << QString::fromStdString(name);
+            }
+        }
+    }
+
+    list.removeDuplicates();
+
+    return list;
+}
+
 void RVizManager::enableTF(bool enable)
 {
     if(tf_display_)
     {
         tf_display_->setEnabled(enable);
-    }
-}
-
-void RVizManager::enableLaser(bool enable)
-{
-    if(laser_display_)
-    {
-        laser_display_->setEnabled(enable);
-    }
-}
-
-void RVizManager::enableMap(bool enable)
-{
-    if(map_display_)
-    {
-        map_display_->setEnabled(enable);
     }
 }
 
@@ -340,6 +315,101 @@ void RVizManager::setMapTopic(QString topic)
     }
 }
 
+void RVizManager::setMarkerTopic(const QString &topic)
+{
+    if(marker_display_)
+    {
+        marker_display_->subProp("Topic")->setValue(topic);
+    }
+}
+
+void RVizManager::setInitialPoseTool()
+{
+    auto tool_manager = manager_->getToolManager();
+
+    tool_manager->setCurrentTool(initial_pose_tool_);
+}
+
+void RVizManager::setGoalPoseTool()
+{
+    auto tool_manager = manager_->getToolManager();
+
+    tool_manager->setCurrentTool(goal_pose_tool_);
+}
+
 void RVizManager::stop()
 {
+}
+
+void RVizManager::resetRViz()
+{
+    manager_->removeAllDisplays();
+
+    #if 1 /* Add Grid */
+    auto grid = manager_->createDisplay(
+                "rviz_default_plugins/Grid",
+                "Grid",
+                true);
+
+    Q_UNUSED(grid);
+    #endif
+
+    #if 1 /* Fixed frame */
+    tf_buffer_ = std::make_shared<tf2_ros::Buffer>(node_->get_clock());
+    tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
+
+    manager_->setFixedFrame("base_link");
+    #endif
+
+    #if 1 /* Add RobotModel display */
+    auto robot_model = manager_->createDisplay(
+                "rviz_default_plugins/RobotModel",
+                "Robot Model",
+                true);
+
+    robot_model->subProp("Description Source")->setValue("Topic");
+    robot_model->subProp("Description Topic")->setValue("/robot_description");
+
+    Q_UNUSED(robot_model);
+    #endif
+
+    #if 1 /* Add TF */
+    tf_display_ = manager_->createDisplay(
+                "rviz_default_plugins/TF",
+                "TF",
+                false);
+    #endif
+
+    #if 1 /* Add LaserScan */
+    laser_display_ = manager_->createDisplay(
+                "rviz_default_plugins/LaserScan",
+                "Laser",
+                true);
+
+    laser_display_->subProp("Style")->setValue("Points");
+    laser_display_->subProp("Size (Pixels)")->setValue(3);
+    laser_display_->subProp("Alpha")->setValue(1);
+    laser_display_->subProp("Decay Time")->setValue(0);
+    laser_display_->subProp("Color Transformer")->setValue("FlatColor");
+    laser_display_->subProp("Color")->setValue(QColor(237, 51, 59));
+
+    laser_display_->subProp("Topic")->setValue("/scan");
+    #endif
+
+    #if 1 /* map */
+    map_display_ = manager_->createDisplay(
+            "rviz_default_plugins/Map",
+            "Map",
+            true);
+
+    map_display_->subProp("Topic")->setValue("/map");
+    #endif
+
+    #if 0 /* trajectory */
+    auto pose =
+        manager_->createDisplay(
+            "rviz_default_plugins/Pose",
+            "Pose",
+            true);
+    #endif
 }
