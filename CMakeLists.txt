@@ -129,6 +129,7 @@ ament_target_dependencies(pose_camera
  rclcpp
  nav_msgs
  sensor_msgs
+ std_msgs
  tf2
  tf2_ros
 )
@@ -168,6 +169,28 @@ ament_target_dependencies(person_tracker_node
   visualization_msgs
   geometry_msgs
   std_msgs
+)
+#--------------------------------------------------------------------
+
+# ===================== build hri_node (bai bao: Safe HRI chi dung 2D LiDAR) =====================
+# Dung lai nguyen ven thu vien include/leg_detector (createClusters, detectPersons, computeWidth)
+add_executable(hri_node
+  src/hri_node.cpp
+
+  include/leg_detector/clustering.cpp
+  include/leg_detector/person_filter.cpp
+  include/leg_detector/types.cpp
+)
+
+target_compile_features(hri_node PUBLIC cxx_std_17)
+
+ament_target_dependencies(hri_node
+  rclcpp
+  sensor_msgs
+  nav_msgs
+  geometry_msgs
+  std_msgs
+  visualization_msgs
 )
 #--------------------------------------------------------------------
 
@@ -217,6 +240,7 @@ install(TARGETS
   fake_odom
   leg_follower_node
   person_tracker_node
+  hri_node
   robot_gui
   DESTINATION lib/${PROJECT_NAME}
 )
@@ -242,7 +266,7 @@ install(DIRECTORY
   DESTINATION share/${PROJECT_NAME}
 )
 
-# Tham số tracker cho launch/person_follow.launch.py
+# Tham số tracker cho launch/person_follow.launch.py và launch/hri.launch.py (mục hri_node:)
 install(FILES leg_detector.yaml
   DESTINATION share/${PROJECT_NAME}/config
 )

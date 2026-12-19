@@ -3,6 +3,8 @@
 #include <rclcpp/rclcpp.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/int32.hpp>   // [HRI] tracker confidence
+#include <sensor_msgs/msg/imu.hpp>   // [HRI] IMU tu T265
 #include <tf2_ros/transform_broadcaster.h>
 #include <tf2_ros/static_transform_broadcaster.h>
 #include <geometry_msgs/msg/transform_stamped.hpp>
@@ -23,6 +25,9 @@ public:
         tf_broadcaster_ = std::make_shared<tf2_ros::TransformBroadcaster>(this);
         static_tf_broadcaster_ = std::make_shared<tf2_ros::StaticTransformBroadcaster>(this);
         joint_pub_ = this->create_publisher<sensor_msgs::msg::JointState>("/joint_states", 10);
+        // [HRI] IMU + do tin cay cua T265 (chi de log, khong tham gia dieu khien)
+        imu_pub_ = this->create_publisher<sensor_msgs::msg::Imu>("/t265/imu", 10);
+        conf_pub_ = this->create_publisher<std_msgs::msg::Int32>("/t265/confidence", 10);
 
         // map -> odom
         geometry_msgs::msg::TransformStamped static_tf;
@@ -223,6 +228,24 @@ private:
 
             odom_pub_->publish(odom_msg);
 
+            // [HRI] ---- IMU (doi truc giong odom: x=-z, y=-x, z=y) ----
+            // rs2_pose da fuse gyro/accel 200 Hz cua T265 (VIO). Gia toc la gia toc
+            // chuyen dong trong he the gioi, KHONG gom trong luc -> frame_id = "odom".
+            sensor_msgs::msg::Imu imu_msg;
+            imu_msg.header.stamp = odom_msg.header.stamp;
+            imu_msg.header.frame_id = "odom";
+            imu_msg.orientation = odom_msg.pose.pose.orientation;
+            imu_msg.angular_velocity = odom_msg.twist.twist.angular;
+            imu_msg.linear_acceleration.x = -pose_data.acceleration.z;
+            imu_msg.linear_acceleration.y = -pose_data.acceleration.x;
+            imu_msg.linear_acceleration.z = pose_data.acceleration.y;
+            imu_pub_->publish(imu_msg);
+
+            // [HRI] ---- tracker_confidence: 0 = failed, 1 = low, 2 = medium, 3 = high ----
+            std_msgs::msg::Int32 conf_msg;
+            conf_msg.data = static_cast<int>(pose_data.tracker_confidence);
+            conf_pub_->publish(conf_msg);
+
             // Publish /tf
             geometry_msgs::msg::TransformStamped tf_msg;
 
@@ -317,6 +340,8 @@ private:
     std::shared_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
     std::shared_ptr<tf2_ros::StaticTransformBroadcaster> static_tf_broadcaster_;
     rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr joint_pub_;
+    rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr imu_pub_;      // [HRI]
+    rclcpp::Publisher<std_msgs::msg::Int32>::SharedPtr conf_pub_;      // [HRI]
     rclcpp::TimerBase::SharedPtr timer_;
     rclcpp::Time last_frame_time_;
     rclcpp::Time last_reconnect_attempt_;

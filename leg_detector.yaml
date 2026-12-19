@@ -51,3 +51,47 @@ person_detector:
     stop_radius: 0.2
     danger_radius: 0.2
     angle_stop: 0.35
+
+# ---------------------------------------------------------------------------
+# hri_node (launch/hri.launch.py) - bai bao "Safe and efficient HRI using 2D LiDAR"
+# Gia tri = gia tri trong bai bao; ly do chon ghi ben canh.
+# ---------------------------------------------------------------------------
+hri_node:
+  ros__parameters:
+    # Tien xu ly + DBSCAN (createClusters: eps = cluster_eps + 1.5*r*dtheta + 0.01)
+    r_min: 0.10                 # [m] bo nhieu sat than robot
+    r_max: 3.0                  # [m] > R_s = 2.5 m, du de thay nguoi truoc khi vao vung active
+    cluster_eps: 0.06           # giong leg_detector/person_detector dang chay on dinh
+
+    # Kiem tra chan + ghep cap (do rong W = computeWidth, khong phu thuoc goc)
+    leg_min_pts: 5              # = MIN_PTS cua DBSCAN
+    leg_w_min: 0.03             # [m] giong gioi han trong createClusters
+    leg_w_max: 0.30             # [m] chan + ong quan rong
+    step_max: 0.45              # [m] khoang cach lon nhat giua 2 chan cua 1 nguoi khi buoc
+    use_legacy_person_filter: false   # true = dung detectPersons cu de so sanh
+
+    # Bam muc tieu
+    lock_sector_deg: 30.0       # chi khoa nguoi dung truoc robot +-30 deg
+    lock_n_init: 3              # 3 scan lien tiep (0.3 s) moi khoa -> tranh khoa nham
+    gate_radius: 0.50           # [m] nguoi di 1.5 m/s chi dich ~0.15 m/scan -> du rong
+    hold_time: 1.0              # [s] giu muc tieu khi bi che khuat ngan
+    ema_alpha: 0.35             # lam muot nhe, tre ~1-2 scan
+    ego_motion_comp: false      # true = bu chuyen dong robot bang /odom T265
+
+    # Dieu khien 3 vung (Eq. 1-2)
+    danger_radius: 0.50         # [m] R_d > ban kinh de robot 0.30 m + bien an toan
+    idle_radius: 2.50           # [m] R_s
+    target_distance: 0.80       # [m] vung xa giao tiep (proxemics)
+    distance_deadzone: 0.20     # [m] tranh rung quanh d_target
+    angle_deadzone_deg: 15.0
+    kp_linear: 0.45             # bao hoa v_max khi sai so ~0.4 m (khong bao hoa ngay nhu 1.8)
+    kp_angular: 0.80            # bao hoa w_max khi lech ~36 deg
+    max_linear_velocity: 0.18
+    max_angular_velocity: 0.50
+    retreat_velocity: 0.18
+    danger_use_raw: true        # vung nguy hiem xet bang khoang cach tho (chua EMA)
+    hold_keep_retreat: true
+
+    scan_timeout: 0.3           # [s] mat /scan -> dung robot
+    publish_markers: true
+    lidar_frame: lidar_link

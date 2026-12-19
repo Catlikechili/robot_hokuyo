@@ -43,6 +43,9 @@ public:
 
         cmd_timeout_ = this->declare_parameter("cmd_timeout", 0.5);
         camera_status_timeout_ = this->declare_parameter("camera_status_timeout", 1.5);
+        // [HRI] false: chi dung LiDAR, khong chan /cmd_vel khi khong co /camera_status
+        // (mac dinh true = giu nguyen hanh vi cu cua person_follow)
+        require_camera_ = this->declare_parameter("require_camera", true);
         last_cmd_time_ = this->now();
         last_camera_status_time_ = this->now();
 
@@ -99,6 +102,7 @@ private:
     double angular_velocity_ = 0.0;
 
     bool is_camera = false;
+    bool require_camera_ = true; // [HRI]
 
     bool connectTCP(const std::string &server_ip, int server_port)
     {
@@ -241,7 +245,7 @@ private:
         const std::string stop_msg = "0,0\n";
 
         // 1) Không nhận /camera_status quá lâu (node camera chết đột ngột, không kịp gửi False)
-        if (is_camera && (now - last_camera_status_time_).seconds() > camera_status_timeout_)
+        if (require_camera_ && is_camera && (now - last_camera_status_time_).seconds() > camera_status_timeout_)
         {
             is_camera = false;
             RCLCPP_WARN(this->get_logger(), "No /camera_status for %.1fs -> treat as camera lost, STOP", camera_status_timeout_);
@@ -313,7 +317,7 @@ private:
         is_camera = msg->data;
         last_camera_status_time_ = this->now();
 
-        if (!is_camera)
+        if (!is_camera && require_camera_)
         {
             if (prev_camera)
             {
@@ -330,7 +334,7 @@ private:
     {
         // Camera mất -> bỏ qua lệnh và KHÔNG làm mới mốc thời gian,
         // để watchdog tiếp tục nhắc "0,0" mỗi 0.5s
-        if (!is_camera)
+        if (require_camera_ && !is_camera)
         {
             return;
         }
